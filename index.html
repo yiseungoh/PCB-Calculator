@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>IPC-2141A Differential Impedance Calculator</title>
+<!-- Google AdSense ── ca-pub-XXXXXXXXXXXXXXXX 를 본인 퍼블리셔 ID로 교체 -->
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-XXXXXXXXXXXXXXXX" crossorigin="anonymous"></script>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet"/>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#060e14;color:#c8d0d8;font-family:'Outfit',sans-serif;min-height:100vh}
+  .ad-container{width:100%;max-width:600px;margin:16px auto;min-height:100px;display:flex;align-items:center;justify-content:center;background:#0a1620;border:1px solid #1a2e3e;border-radius:8px;overflow:hidden}
+  .ad-container ins{width:100%}
+  input[type=range]{-webkit-appearance:none;appearance:none;height:6px;background:#1a2e3e;border-radius:3px;cursor:pointer;width:100%}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:#e8a020;cursor:pointer;border:2px solid #060e14;box-shadow:0 0 4px rgba(232,160,32,0.4)}
+  input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#e8a020;cursor:pointer;border:2px solid #060e14;box-shadow:0 0 4px rgba(232,160,32,0.4)}
+  input[type=range]::-webkit-slider-runnable-track{height:6px;background:#1a2e3e;border-radius:3px}
+  input[type=range]::-moz-range-track{height:6px;background:#1a2e3e;border-radius:3px}
+  input[type=number]{outline:none}
+  input[type=number]:focus{border-color:#e8a020 !important}
+  button{outline:none}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script>
+"use strict";
+const e = React.createElement;
+const {useState, useMemo, useCallback} = React;
+
+/*
+ * IPC-2141A (2004) Impedance Formulas
+ * All modes use IPC-2141 standard coupling:
+ *   Microstrip / CPWG:    Zdiff = 2·Z₀·(1 − 0.48·exp(−0.96·S/H))
+ *   Stripline / CPWG-SL:  Zdiff = 2·Z₀·(1 − 0.347·exp(−2.9·S/B))
+ * CPWG Z₀: Conformal Mapping (Wadell 1991, Wen 1969)
+ */
+
+const C0 = 299792458;
+
+function ipcMicrostripZ0(W,H,T,Er){return(87/Math.sqrt(Er+1.41))*Math.log(5.98*H/(0.8*W+T))}
+function microstripErEff(W,H,Er){const u=W/H;if(u<=1)return(Er+1)/2+((Er-1)/2)*(Math.sqrt(W/(W+12*H))+0.04*Math.pow(1-u,2));return(Er+1)/2+((Er-1)/2)*Math.sqrt(W/(W+12*H))}
+
+function calcMicrostripDiff(p){
+  const{W,G,H,T,Er}=p;
+  const whValid=(W/H)>=0.1&&(W/H)<=2.0;
+  const Z0=ipcMicrostripZ0(W,H,T,Er);
+  const erEff=microstripErEff(W,H,Er);
+  const kc=0.48*Math.exp(-0.96*G/H);
+  const Z_odd=Z0*(1-kc),Z_even=Z0*(1+kc);
+  const delay=Math.sqrt(erEff)/(C0*1e-3)*1e12;
+  return{Z_single:Z0,Z_odd,Z_even,Z_diff:2*Z_odd,Z_common:Z_even/2,Eeff:erEff,Eeff_diff:erEff,delay,kc,whValid};
+}
+
+function ipcStriplineZ0(W,B,T,Er){return(60/Math.sqrt(Er))*Math.log(4*B/(0.67*Math.PI*(0.8*W+T)))}
+
+function calcStriplineDiff(p){
+  const{W,G,H,H2,T,Er}=p;
+  const B=H+H2+T,Z0=ipcStriplineZ0(W,B,T,Er);
+  const kc=0.347*Math.exp(-2.9*G/B);
+  const Z_odd=Z0*(1-kc),Z_even=Z0*(1+kc);
+  const delay=Math.sqrt(Er)/(C0*1e-3)*1e12;
+  return{Z_single:Z0,Z_odd,Z_even,Z_diff:2*Z_odd,Z_common:Z_even/2,Eeff:Er,Eeff_diff:Er,delay,kc,whValid:true};
+}
+
+function ellipticK(k){
+  if(k>=1)return Infinity;if(k<=0)return Math.PI/2;
+  let a=1,b=Math.sqrt(1-k*k);
+  for(let i=0;i<30;i++){const aN=(a+b)/2,bN=Math.sqrt(a*b);if(Math.abs(aN-bN)<1e-15)break;a=aN;b=bN}
+  return Math.PI/(2*a);
+}
+
+function calcCPWGDiff(p){
+  const{W,S,G,H,T,Er}=p;
+  const We=W+(T/Math.PI)*(1+Math.log(4*Math.PI*W/T));
+  const a=We/2,b=We/2+S;
+  const k0=a/b,k0p=Math.sqrt(1-k0*k0);
+  const k1=Math.tanh((Math.PI*a)/(2*H))/Math.tanh((Math.PI*b)/(2*H));
+  const k1p=Math.sqrt(1-k1*k1);
+  const Kk0=ellipticK(k0),Kk0p=ellipticK(k0p),Kk1=ellipticK(k1),Kk1p=ellipticK(k1p);
+  // Conformal mapping (no shielding correction for single-GND surface structure)
+  var r0=Kk0/Kk0p, r1=Kk1/Kk1p;
+  var erEff=(r0+Er*r1)/(r0+r1);
+  var Z_single=(60*Math.PI)/(Math.sqrt(erEff)*(r0+r1));
+  // S→∞ 일 때 CPWG → Microstrip. Conformal mapping은 공기경계를 무시하므로
+  // S가 클 때 Z0가 microstrip보다 커지는 비물리적 결과 발생. 상한 클램핑.
+  var Z0_ms=ipcMicrostripZ0(W,H,T,Er);
+  var erEff_ms=microstripErEff(W,H,Er);
+  if(Z_single>Z0_ms){Z_single=Z0_ms;erEff=erEff_ms;}
+  const kc=0.48*Math.exp(-0.96*G/H);
+  const Z_odd=Z_single*(1-kc),Z_even=Z_single*(1+kc);
+  const delay=Math.sqrt(erEff)/(C0*1e-3)*1e12;
+  return{Z_single,Z_odd,Z_even,Z_diff:2*Z_odd,Z_common:Z_even/2,Eeff:erEff,Eeff_diff:erEff,delay,kc,whValid:true};
+}
+
+function calcCPWGStriplineDiff(p){
+  const{W,S,G,H,H2,T,Er}=p;
+  const We=W+(T/Math.PI)*(1+Math.log(4*Math.PI*W/T));
+  const a=We/2,b=We/2+S;
+  const k0=a/b,k0p=Math.sqrt(1-k0*k0);
+  const k1=Math.tanh((Math.PI*a)/(2*H))/Math.tanh((Math.PI*b)/(2*H)),k1p=Math.sqrt(1-k1*k1);
+  const k2=Math.tanh((Math.PI*a)/(2*H2))/Math.tanh((Math.PI*b)/(2*H2)),k2p=Math.sqrt(1-k2*k2);
+  const Kk0=ellipticK(k0),Kk0p=ellipticK(k0p),Kk1=ellipticK(k1),Kk1p=ellipticK(k1p),Kk2=ellipticK(k2),Kk2p=ellipticK(k2p);
+  const erEff=Er;
+  // Dual ground plane shielding: r0 decays exponentially (α=1.0)
+  var r0_sh=Kk0/Kk0p*Math.exp(-1.0*S/Math.max(H,H2));
+  var Z_single=(60*Math.PI)/(Math.sqrt(erEff)*(r0_sh+Kk1/Kk1p+Kk2/Kk2p));
+  // S→∞: coplanar ground 소멸 → stripline 수렴. 상한 클램핑.
+  const B=H+H2+T;
+  var Z0_sl=ipcStriplineZ0(W,B,T,Er);
+  if(Z_single>Z0_sl){Z_single=Z0_sl;}
+  const kc=0.347*Math.exp(-2.9*G/B);
+  const Z_odd=Z_single*(1-kc),Z_even=Z_single*(1+kc);
+  const delay=Math.sqrt(erEff)/(C0*1e-3)*1e12;
+  return{Z_single,Z_odd,Z_even,Z_diff:2*Z_odd,Z_common:Z_even/2,Eeff:erEff,Eeff_diff:erEff,delay,kc,whValid:true};
+}
+
+const MODES=[
+  {id:"cpwg",label:"CPWG",desc:"Coplanar Waveguide with Ground"},
+  {id:"microstrip",label:"Microstrip",desc:"Edge-Coupled Microstrip (IPC-2141)"},
+  {id:"stripline",label:"Stripline",desc:"Edge-Coupled Stripline (IPC-2141)"},
+  {id:"cpwg_strip",label:"CPWG Strip",desc:"Coplanar Waveguide Stripline (dual GND)"},
+];
+
+const PRESETS={
+  cpwg:[
+    {name:"USB 3.0 (90\u03A9)",W:127,S:150,G:200,H:200,T:35,Er:4.2},
+    {name:"PCIe Gen4 (85\u03A9)",W:100,S:127,G:200,H:170,T:35,Er:3.5},
+    {name:"HDMI 2.1 (100\u03A9)",W:100,S:150,G:250,H:200,T:35,Er:4.0},
+  ],
+  microstrip:[
+    {name:"USB 3.0 (90\u03A9)",W:115,G:150,H:100,T:35,Er:4.2},
+    {name:"DDR4 (80\u03A9)",W:100,G:130,H:100,T:35,Er:4.0},
+    {name:"LVDS (100\u03A9)",W:100,G:200,H:110,T:35,Er:4.3},
+  ],
+  stripline:[
+    {name:"PCIe Gen5 (85\u03A9)",W:90,G:180,H:150,H2:150,T:35,Er:3.5},
+    {name:"10G Ether (100\u03A9)",W:80,G:200,H:200,H2:200,T:18,Er:3.5},
+    {name:"DDR5 (80\u03A9)",W:85,G:150,H:130,H2:130,T:25,Er:4.0},
+  ],
+  cpwg_strip:[
+    {name:"PCIe Gen5 (85\u03A9)",W:90,S:120,G:180,H:150,H2:150,T:35,Er:3.5},
+    {name:"10G Ether (100\u03A9)",W:75,S:150,G:200,H:200,H2:200,T:18,Er:3.5},
+    {name:"DDR5 (80\u03A9)",W:80,S:100,G:150,H:130,H2:130,T:25,Er:4.0},
+  ],
+};
+
+// ─── SVG Cross Sections ───
+function CrossSectionCPWG({W,S,G,H,T}){
+  const Wm=W/1000,Sm=S/1000,Gm=G/1000,Hm=H/1000,Tm=T/1000;
+  const sw=500,sh=220,sc=80,cx=sw/2,gY=180;
+  const tY=gY-Hm*sc,tH=Math.max(Tm*sc,4);
+  const wP=Wm*sc,sP=Sm*sc,gP=Gm*sc;
+  const t1=cx-gP/2-wP,t2=cx+gP/2,g1E=t1-sP,g2S=t2+wP+sP;
+  const dY=tY-30;
+  return e("svg",{viewBox:"0 0 "+sw+" "+sh,style:{width:"100%",maxWidth:500}},
+    e("defs",null,
+      e("pattern",{id:"d",patternUnits:"userSpaceOnUse",width:6,height:6},e("rect",{width:6,height:6,fill:"#1a2634"}),e("circle",{cx:3,cy:3,r:.6,fill:"#2a4a5f",opacity:.5})),
+      e("pattern",{id:"h",patternUnits:"userSpaceOnUse",width:4,height:4,patternTransform:"rotate(45)"},e("line",{x1:0,y1:0,x2:0,y2:4,stroke:"#f0a030",strokeWidth:.5,opacity:.4}))
+    ),
+    e("rect",{x:20,y:tY,width:sw-40,height:gY-tY,fill:"url(#d)",stroke:"#2a4a5f",strokeWidth:.5,rx:2}),
+    e("text",{x:cx,y:(tY+gY)/2+4,textAnchor:"middle",fill:"#4a8ab0",fontSize:11,fontFamily:"mono",opacity:.7},"\u03B5r"),
+    e("rect",{x:20,y:gY,width:sw-40,height:8,fill:"#c8820a",rx:1}),e("rect",{x:20,y:gY,width:sw-40,height:8,fill:"url(#h)",rx:1}),
+    e("text",{x:cx,y:gY+20,textAnchor:"middle",fill:"#8a9aaa",fontSize:9,fontFamily:"mono"},"GROUND PLANE"),
+    e("rect",{x:20,y:tY-tH,width:g1E-20,height:tH,fill:"#c8820a",rx:1}),
+    e("rect",{x:g2S,y:tY-tH,width:sw-20-g2S,height:tH,fill:"#c8820a",rx:1}),
+    e("rect",{x:t1,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("rect",{x:t2,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("text",{x:t1+wP/2,y:tY-tH-8,textAnchor:"middle",fill:"#ff6b6b",fontSize:13,fontWeight:"bold",fontFamily:"mono"},"+"),
+    e("text",{x:t2+wP/2,y:tY-tH-8,textAnchor:"middle",fill:"#6baaff",fontSize:13,fontWeight:"bold",fontFamily:"mono"},"\u2212"),
+    e("text",{x:t1+wP/2,y:dY-4,textAnchor:"middle",fill:"#e8a020",fontSize:8,fontFamily:"mono"},"W"),
+    e("text",{x:cx,y:dY+11,textAnchor:"middle",fill:"#6baaff",fontSize:8,fontFamily:"mono"},"G"),
+    e("text",{x:(g1E+t1)/2,y:dY-4,textAnchor:"middle",fill:"#8a9aaa",fontSize:8,fontFamily:"mono"},"S"),
+    e("text",{x:sw-28,y:(tY+gY)/2+3,fill:"#4a8ab0",fontSize:8,fontFamily:"mono"},"H")
+  );
+}
+
+function CrossSectionMicrostrip({W,G,H,T}){
+  const Wm=W/1000,Gm=G/1000,Hm=H/1000,Tm=T/1000;
+  const sw=500,sh=220,sc=80,cx=sw/2,gY=180;
+  const tY=gY-Hm*sc,tH=Math.max(Tm*sc,4);
+  const wP=Wm*sc,gP=Gm*sc;
+  const t1=cx-gP/2-wP,t2=cx+gP/2,dY=tY-30;
+  return e("svg",{viewBox:"0 0 "+sw+" "+sh,style:{width:"100%",maxWidth:500}},
+    e("defs",null,
+      e("pattern",{id:"d",patternUnits:"userSpaceOnUse",width:6,height:6},e("rect",{width:6,height:6,fill:"#1a2634"}),e("circle",{cx:3,cy:3,r:.6,fill:"#2a4a5f",opacity:.5})),
+      e("pattern",{id:"h",patternUnits:"userSpaceOnUse",width:4,height:4,patternTransform:"rotate(45)"},e("line",{x1:0,y1:0,x2:0,y2:4,stroke:"#f0a030",strokeWidth:.5,opacity:.4}))
+    ),
+    e("rect",{x:20,y:tY,width:sw-40,height:gY-tY,fill:"url(#d)",stroke:"#2a4a5f",strokeWidth:.5,rx:2}),
+    e("text",{x:cx,y:(tY+gY)/2+4,textAnchor:"middle",fill:"#4a8ab0",fontSize:11,fontFamily:"mono",opacity:.7},"\u03B5r"),
+    e("rect",{x:20,y:gY,width:sw-40,height:8,fill:"#c8820a",rx:1}),e("rect",{x:20,y:gY,width:sw-40,height:8,fill:"url(#h)",rx:1}),
+    e("text",{x:cx,y:gY+20,textAnchor:"middle",fill:"#8a9aaa",fontSize:9,fontFamily:"mono"},"GROUND PLANE"),
+    e("rect",{x:20,y:tY-tH-40,width:sw-40,height:40,fill:"none",stroke:"#1a2e3e",strokeWidth:.5,strokeDasharray:"4 4",rx:2}),
+    e("text",{x:cx,y:tY-tH-18,textAnchor:"middle",fill:"#2a4a5f",fontSize:9,fontFamily:"mono",opacity:.6},"AIR"),
+    e("rect",{x:t1,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("rect",{x:t2,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("text",{x:t1+wP/2,y:tY-tH-8,textAnchor:"middle",fill:"#ff6b6b",fontSize:13,fontWeight:"bold",fontFamily:"mono"},"+"),
+    e("text",{x:t2+wP/2,y:tY-tH-8,textAnchor:"middle",fill:"#6baaff",fontSize:13,fontWeight:"bold",fontFamily:"mono"},"\u2212"),
+    e("text",{x:t1+wP/2,y:dY-4,textAnchor:"middle",fill:"#e8a020",fontSize:8,fontFamily:"mono"},"W"),
+    e("text",{x:cx,y:dY+11,textAnchor:"middle",fill:"#6baaff",fontSize:8,fontFamily:"mono"},"G"),
+    e("text",{x:sw-28,y:(tY+gY)/2+3,fill:"#4a8ab0",fontSize:8,fontFamily:"mono"},"H")
+  );
+}
+
+function CrossSectionStripline({W,G,H,H2,T}){
+  const Wm=W/1000,Gm=G/1000,Hm=H/1000,H2m=H2/1000,Tm=T/1000;
+  const sw=500,sh=240,sc=80,cx=sw/2,bY=200;
+  const tY=bY-Hm*sc,tH=Math.max(Tm*sc,4),topY=tY-tH-H2m*sc;
+  const wP=Wm*sc,gP=Gm*sc;
+  const t1=cx-gP/2-wP,t2=cx+gP/2;
+  return e("svg",{viewBox:"0 0 "+sw+" "+sh,style:{width:"100%",maxWidth:500}},
+    e("defs",null,
+      e("pattern",{id:"d",patternUnits:"userSpaceOnUse",width:6,height:6},e("rect",{width:6,height:6,fill:"#1a2634"}),e("circle",{cx:3,cy:3,r:.6,fill:"#2a4a5f",opacity:.5})),
+      e("pattern",{id:"h",patternUnits:"userSpaceOnUse",width:4,height:4,patternTransform:"rotate(45)"},e("line",{x1:0,y1:0,x2:0,y2:4,stroke:"#f0a030",strokeWidth:.5,opacity:.4}))
+    ),
+    e("rect",{x:20,y:topY+8,width:sw-40,height:bY-topY-8,fill:"url(#d)",stroke:"#2a4a5f",strokeWidth:.5,rx:2}),
+    e("text",{x:70,y:(tY+bY)/2+4,textAnchor:"middle",fill:"#4a8ab0",fontSize:11,fontFamily:"mono",opacity:.7},"\u03B5r"),
+    e("rect",{x:20,y:topY,width:sw-40,height:8,fill:"#c8820a",rx:1}),e("rect",{x:20,y:topY,width:sw-40,height:8,fill:"url(#h)",rx:1}),
+    e("text",{x:cx,y:topY-6,textAnchor:"middle",fill:"#8a9aaa",fontSize:9,fontFamily:"mono"},"TOP GND"),
+    e("rect",{x:20,y:bY,width:sw-40,height:8,fill:"#c8820a",rx:1}),e("rect",{x:20,y:bY,width:sw-40,height:8,fill:"url(#h)",rx:1}),
+    e("text",{x:cx,y:bY+20,textAnchor:"middle",fill:"#8a9aaa",fontSize:9,fontFamily:"mono"},"BOT GND"),
+    e("rect",{x:t1,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("rect",{x:t2,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("text",{x:t1+wP/2,y:tY-tH-6,textAnchor:"middle",fill:"#ff6b6b",fontSize:12,fontWeight:"bold",fontFamily:"mono"},"+"),
+    e("text",{x:t2+wP/2,y:tY-tH-6,textAnchor:"middle",fill:"#6baaff",fontSize:12,fontWeight:"bold",fontFamily:"mono"},"\u2212"),
+    e("text",{x:t2+wP/2,y:tY+22,textAnchor:"middle",fill:"#e8a020",fontSize:8,fontFamily:"mono"},"W"),
+    e("text",{x:cx,y:tY+22,textAnchor:"middle",fill:"#6baaff",fontSize:8,fontFamily:"mono"},"G"),
+    e("text",{x:sw-22,y:(tY+bY)/2+3,fill:"#4a8ab0",fontSize:8,fontFamily:"mono"},"H"),
+    e("text",{x:sw-42,y:(topY+8+tY-tH)/2+3,fill:"#b06ae0",fontSize:8,fontFamily:"mono"},"H2")
+  );
+}
+
+function CrossSectionCPWGStripline({W,S,G,H,H2,T}){
+  const Wm=W/1000,Sm=S/1000,Gm=G/1000,Hm=H/1000,H2m=H2/1000,Tm=T/1000;
+  const sw=500,sh=240,sc=80,cx=sw/2,bY=200;
+  const tY=bY-Hm*sc,tH=Math.max(Tm*sc,4),topY=tY-tH-H2m*sc;
+  const wP=Wm*sc,sP=Sm*sc,gP=Gm*sc;
+  const t1=cx-gP/2-wP,t2=cx+gP/2;
+  const g1E=t1-sP,g2S=t2+wP+sP;
+  return e("svg",{viewBox:"0 0 "+sw+" "+sh,style:{width:"100%",maxWidth:500}},
+    e("defs",null,
+      e("pattern",{id:"d",patternUnits:"userSpaceOnUse",width:6,height:6},e("rect",{width:6,height:6,fill:"#1a2634"}),e("circle",{cx:3,cy:3,r:.6,fill:"#2a4a5f",opacity:.5})),
+      e("pattern",{id:"h",patternUnits:"userSpaceOnUse",width:4,height:4,patternTransform:"rotate(45)"},e("line",{x1:0,y1:0,x2:0,y2:4,stroke:"#f0a030",strokeWidth:.5,opacity:.4}))
+    ),
+    e("rect",{x:20,y:topY+8,width:sw-40,height:bY-topY-8,fill:"url(#d)",stroke:"#2a4a5f",strokeWidth:.5,rx:2}),
+    e("text",{x:70,y:(tY+bY)/2+4,textAnchor:"middle",fill:"#4a8ab0",fontSize:11,fontFamily:"mono",opacity:.7},"\u03B5r"),
+    e("rect",{x:20,y:topY,width:sw-40,height:8,fill:"#c8820a",rx:1}),e("rect",{x:20,y:topY,width:sw-40,height:8,fill:"url(#h)",rx:1}),
+    e("text",{x:cx,y:topY-6,textAnchor:"middle",fill:"#8a9aaa",fontSize:9,fontFamily:"mono"},"TOP GND"),
+    e("rect",{x:20,y:bY,width:sw-40,height:8,fill:"#c8820a",rx:1}),e("rect",{x:20,y:bY,width:sw-40,height:8,fill:"url(#h)",rx:1}),
+    e("text",{x:cx,y:bY+20,textAnchor:"middle",fill:"#8a9aaa",fontSize:9,fontFamily:"mono"},"BOT GND"),
+    e("rect",{x:20,y:tY-tH,width:Math.max(g1E-20,0),height:tH,fill:"#c8820a",rx:1}),
+    e("rect",{x:g2S,y:tY-tH,width:Math.max(sw-20-g2S,0),height:tH,fill:"#c8820a",rx:1}),
+    e("rect",{x:t1,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("rect",{x:t2,y:tY-tH,width:wP,height:tH,fill:"#e8a020",rx:1}),
+    e("text",{x:t1+wP/2,y:tY-tH-6,textAnchor:"middle",fill:"#ff6b6b",fontSize:12,fontWeight:"bold",fontFamily:"mono"},"+"),
+    e("text",{x:t2+wP/2,y:tY-tH-6,textAnchor:"middle",fill:"#6baaff",fontSize:12,fontWeight:"bold",fontFamily:"mono"},"\u2212"),
+    e("text",{x:t2+wP/2,y:tY+16,textAnchor:"middle",fill:"#e8a020",fontSize:8,fontFamily:"mono"},"W"),
+    e("text",{x:cx,y:tY+16,textAnchor:"middle",fill:"#6baaff",fontSize:8,fontFamily:"mono"},"G"),
+    e("text",{x:(g1E+t1)/2,y:tY-tH-6,textAnchor:"middle",fill:"#8a9aaa",fontSize:8,fontFamily:"mono"},"S"),
+    e("text",{x:sw-22,y:(tY+bY)/2+3,fill:"#4a8ab0",fontSize:8,fontFamily:"mono"},"H"),
+    e("text",{x:sw-42,y:(topY+8+tY-tH)/2+3,fill:"#b06ae0",fontSize:8,fontFamily:"mono"},"H2")
+  );
+}
+
+// ─── UI Helpers ───
+function ParamInput({label,unit,value,onChange,min,max,step,color,decimals}){
+  const dv=decimals!=null?value.toFixed(decimals):value;
+  return e("div",{style:{display:"flex",alignItems:"center",gap:8,marginBottom:10}},
+    e("label",{style:{width:28,fontWeight:700,fontSize:14,color:color||"#c8d0d8",fontFamily:"'JetBrains Mono',monospace",letterSpacing:1}},label),
+    e("input",{type:"range",min,max,step,value,onChange:function(ev){onChange(parseFloat(ev.target.value))},
+      style:{flex:1,accentColor:color||"#e8a020",height:6,cursor:"pointer"}}),
+    e("div",{style:{display:"flex",alignItems:"baseline",gap:2,minWidth:100,justifyContent:"flex-end"}},
+      e("input",{type:"number",min,max,step,value:dv,onChange:function(ev){onChange(parseFloat(ev.target.value)||min)},
+        style:{width:66,background:"#0d1a24",border:"1px solid #1e3344",borderRadius:4,color:"#e0e8f0",padding:"4px 6px",fontFamily:"'JetBrains Mono',monospace",fontSize:13,textAlign:"right"}}),
+      e("span",{style:{fontSize:10,color:"#5a7a8a",fontFamily:"'JetBrains Mono',monospace"}},unit)
+    )
+  );
+}
+
+function ResultCard({label,value,unit,accent,big}){
+  return e("div",{style:{
+    background:big?"linear-gradient(135deg,#0a1e2e,#122a3a)":"#0c1822",
+    border:"1px solid "+(big?accent||"#e8a020":"#1a2e3e"),borderRadius:8,
+    padding:big?"16px 20px":"12px 16px",textAlign:"center",minWidth:big?180:100,
+    boxShadow:big?"0 0 20px "+(accent||"#e8a020")+"22":"none",flex:1,
+  }},
+    e("div",{style:{fontSize:10,color:"#5a7a8a",letterSpacing:1.5,textTransform:"uppercase",fontFamily:"'JetBrains Mono',monospace",marginBottom:6}},label),
+    e("div",{style:{fontSize:big?32:20,fontWeight:800,color:accent||"#e0e8f0",fontFamily:"'JetBrains Mono',monospace",lineHeight:1}},
+      value,e("span",{style:{fontSize:big?14:11,fontWeight:400,color:"#5a7a8a",marginLeft:4}},unit))
+  );
+}
+
+function dlIcon(){
+  return e("svg",{width:14,height:14,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:2},
+    e("path",{d:"M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"}),
+    e("polyline",{points:"7 10 12 15 17 10"}),
+    e("line",{x1:12,y1:15,x2:12,y2:3})
+  );
+}
+
+// ─── Main App ───
+function App(){
+  const[mode,setMode]=useState("microstrip");
+  const[W,setW]=useState(150);
+  const[S,setS]=useState(150);
+  const[G,setG]=useState(150);
+  const[H,setH]=useState(110);
+  const[H2,setH2]=useState(150);
+  const[T,setT]=useState(17.5);
+  const[Er,setEr]=useState(4.5);
+
+  const result=useMemo(function(){
+    const mm=function(v){return v/1000};
+    if(mode==="cpwg")return calcCPWGDiff({W:mm(W),S:mm(S),G:mm(G),H:mm(H),T:mm(T),Er:Er});
+    if(mode==="microstrip")return calcMicrostripDiff({W:mm(W),G:mm(G),H:mm(H),T:mm(T),Er:Er});
+    if(mode==="cpwg_strip")return calcCPWGStriplineDiff({W:mm(W),S:mm(S),G:mm(G),H:mm(H),H2:mm(H2),T:mm(T),Er:Er});
+    return calcStriplineDiff({W:mm(W),G:mm(G),H:mm(H),H2:mm(H2),T:mm(T),Er:Er});
+  },[mode,W,S,G,H,H2,T,Er]);
+
+  const applyPreset=useCallback(function(p){
+    setW(p.W);setG(p.G);setH(p.H);setT(p.T);setEr(p.Er);
+    if(p.S!=null)setS(p.S);
+    if(p.H2!=null)setH2(p.H2);
+  },[]);
+
+  const cur=MODES.find(function(m){return m.id===mode});
+  const presets=PRESETS[mode];
+
+  const NOTES={
+    cpwg:{formula:"Z\u2080 via conformal mapping K(k)/K'(k) (Wadell 1991). Zdiff = 2\u00D7Z\u2080\u00D7(1 \u2212 0.48\u00D7e^(\u22120.96\u00D7G/H)).",ref:"IPC-2141A \u00A74.4.1 coupling, Wadell (1991) Ch.4.4.3"},
+    microstrip:{
+      formula:"Z\u2080 = (87/\u221A(\u03B5r+1.41)) \u00D7 ln(5.98H/(0.8W+T)). Zdiff = 2\u00D7Z\u2080\u00D7(1 \u2212 0.48\u00D7e^(\u22120.96\u00D7S/H)).",
+      ref:"IPC-2141A \u00A74.2.1, National Semiconductor AN-905",
+      warn:result.whValid?null:"\u26A0 W/H ratio outside valid range (0.1\u20132.0)"
+    },
+    stripline:{
+      formula:"Z\u2080 = (60/\u221A\u03B5r) \u00D7 ln(4B/(0.67\u03C0(0.8W+T))), B=H+H2+T. Zdiff = 2\u00D7Z\u2080\u00D7(1 \u2212 0.347\u00D7e^(\u22122.9\u00D7S/B)).",
+      ref:"IPC-2141A \u00A74.3, RF Design Guide (Vizmuller)"
+    },
+    cpwg_strip:{
+      formula:"Z\u2080 via conformal mapping K(k\u2080,k\u2081,k\u2082) (Ghione 1993). Zdiff = 2\u00D7Z\u2080\u00D7(1 \u2212 0.347\u00D7e^(\u22122.9\u00D7G/B)).",
+      ref:"IPC-2141A \u00A74.4.2 coupling, Wen (1969), Ghione & Naldi (1993)"
+    },
+  };
+  const note=NOTES[mode];
+
+  function fmt(v,d){return isFinite(v)?v.toFixed(d||2):"\u2014"}
+
+  function saveTXT(){
+    var modeLabel=cur.label;
+    var ts=new Date().toISOString().replace(/[:.]/g,"-").slice(0,19);
+    var hasS=mode==="cpwg"||mode==="cpwg_strip";
+    var hasH2=mode==="stripline"||mode==="cpwg_strip";
+    var lines=[
+      "\u2550".repeat(50),
+      "  IPC-2141A Differential Impedance Report",
+      "  Generated: "+new Date().toLocaleString(),
+      "\u2550".repeat(50),"",
+      "[Structure]",
+      "  Type          : "+modeLabel+" ("+cur.desc+")","",
+      "[Geometry]",
+      "  W  (trace width)     : "+W+" \u03BCm",
+    ];
+    if(hasS)lines.push("  S  (coplanar gap)    : "+S+" \u03BCm");
+    lines.push("  G  (pair gap)        : "+G+" \u03BCm");
+    lines.push("  H  (dielectric H)    : "+H+" \u03BCm");
+    if(hasH2)lines.push("  H2 (dielectric H2)   : "+H2+" \u03BCm");
+    lines.push("  T  (trace thickness) : "+T.toFixed(1)+" \u03BCm");
+    lines.push("  \u03B5r (dielectric)      : "+Er);
+    lines.push("");
+    lines.push("[Results]");
+    lines.push("  Zdiff  (differential)  : "+fmt(result.Z_diff)+" \u03A9");
+    lines.push("  Z0     (single-ended)  : "+fmt(result.Z_single)+" \u03A9");
+    lines.push("  Zodd   (odd-mode)      : "+fmt(result.Z_odd)+" \u03A9");
+    lines.push("  Zeven  (even-mode)     : "+fmt(result.Z_even)+" \u03A9");
+    lines.push("  \u03B5r_eff                 : "+fmt(result.Eeff_diff,3));
+    lines.push("  Coupling (k)           : "+fmt(result.kc*100,1)+" %");
+    lines.push("  Prop. Delay            : "+fmt(result.delay)+" ps/mm");
+    lines.push("");
+    lines.push("[Reference]");
+    lines.push("  "+note.formula);
+    lines.push("  "+note.ref);
+    lines.push("  Accuracy: Microstrip ~5-7%, Stripline ~1-2%");
+    lines.push("\u2550".repeat(50));
+    var blob=new Blob([lines.join("\n")],{type:"text/plain"});
+    var a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="IPC2141_"+modeLabel+"_"+ts+".txt";a.click();URL.revokeObjectURL(a.href);
+  }
+
+  function saveCSV(){
+    var modeLabel=cur.label;
+    var ts=new Date().toISOString().replace(/[:.]/g,"-").slice(0,19);
+    var hasS=mode==="cpwg"||mode==="cpwg_strip";
+    var hasH2=mode==="stripline"||mode==="cpwg_strip";
+    var header=["Type","W(\u03BCm)"];if(hasS)header.push("S(\u03BCm)");
+    header.push("G(\u03BCm)","H(\u03BCm)");if(hasH2)header.push("H2(\u03BCm)");
+    header.push("T(\u03BCm)","Er","Zdiff(\u03A9)","Z0(\u03A9)","Zodd(\u03A9)","Zeven(\u03A9)","Er_eff","Coupling(%)","Delay(ps/mm)");
+    var row=[modeLabel,W];if(hasS)row.push(S);row.push(G,H);if(hasH2)row.push(H2);
+    row.push(T.toFixed(1),Er,fmt(result.Z_diff),fmt(result.Z_single),fmt(result.Z_odd),fmt(result.Z_even),fmt(result.Eeff_diff,3),fmt(result.kc*100,1),fmt(result.delay));
+    var csv=header.join(",")+"\n"+row.join(",");
+    var blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8"});
+    var a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="IPC2141_"+modeLabel+"_"+ts+".csv";a.click();URL.revokeObjectURL(a.href);
+  }
+
+  var btnBase={flex:1,padding:"10px 12px",background:"#0a1620",border:"1px solid #1a2e3e",borderRadius:8,color:"#7a9aaa",cursor:"pointer",fontSize:12,fontFamily:"'JetBrains Mono',monospace",transition:"all .2s",display:"flex",alignItems:"center",justifyContent:"center",gap:6};
+
+  return e("div",{style:{minHeight:"100vh",display:"flex",flexDirection:"column",alignItems:"center",padding:"30px 16px"}},
+    e("div",{style:{width:"100%",maxWidth:600}},
+
+      // Header
+      e("div",{style:{marginBottom:24,textAlign:"center"}},
+        e("div",{style:{display:"inline-block",padding:"3px 10px",borderRadius:4,background:"#1a2a1a",border:"1px solid #2a4a2a",marginBottom:10}},
+          e("span",{style:{fontSize:10,letterSpacing:2,color:"#4a9a4a",fontFamily:"'JetBrains Mono',monospace",fontWeight:700}},"IPC-2141A COMPLIANT")
+        ),
+        e("h1",{style:{margin:0,fontSize:21,fontWeight:700,color:"#e0e8f0",fontFamily:"'JetBrains Mono',monospace",letterSpacing:-.5}},
+          e("span",{style:{color:"#e8a020"}},"Differential")," Impedance Calculator"
+        ),
+        e("div",{style:{fontSize:12,color:"#4a6a7a",marginTop:4}},cur.desc)
+      ),
+
+      // Ad: Top banner
+      e("div",{className:"ad-container",style:{marginBottom:16}},
+        e("ins",{className:"adsbygoogle",style:{display:"block"},"data-ad-client":"ca-pub-XXXXXXXXXXXXXXXX","data-ad-slot":"XXXXXXXXXX","data-ad-format":"horizontal","data-full-width-responsive":"true"})
+      ),
+
+      // Mode tabs
+      e("div",{style:{display:"flex",gap:4,marginBottom:20,background:"#0a1620",border:"1px solid #1a2e3e",borderRadius:10,padding:4}},
+        MODES.map(function(m){return e("button",{key:m.id,onClick:function(){setMode(m.id)},style:{
+          flex:1,padding:"10px 6px",border:"none",borderRadius:8,
+          background:mode===m.id?"#e8a020":"transparent",
+          color:mode===m.id?"#060e14":"#5a7a8a",
+          fontFamily:"'JetBrains Mono',monospace",fontSize:11,
+          fontWeight:mode===m.id?800:400,cursor:"pointer",transition:"all .2s"
+        }},m.label)})
+      ),
+
+      // Cross section
+      e("div",{style:{background:"#0a1620",border:"1px solid #1a2e3e",borderRadius:10,padding:"16px 12px 8px",marginBottom:20}},
+        mode==="cpwg"&&e(CrossSectionCPWG,{W:W,S:S,G:G,H:H,T:T}),
+        mode==="microstrip"&&e(CrossSectionMicrostrip,{W:W,G:G,H:H,T:T}),
+        mode==="stripline"&&e(CrossSectionStripline,{W:W,G:G,H:H,H2:H2,T:T}),
+        mode==="cpwg_strip"&&e(CrossSectionCPWGStripline,{W:W,S:S,G:G,H:H,H2:H2,T:T})
+      ),
+
+      // Presets
+      e("div",{style:{display:"flex",gap:8,marginBottom:20,flexWrap:"wrap"}},
+        presets.map(function(p){return e("button",{key:p.name,onClick:function(){applyPreset(p)},style:{
+          background:"#0c1822",border:"1px solid #1a2e3e",borderRadius:6,
+          color:"#7a9aaa",padding:"6px 12px",fontSize:11,cursor:"pointer",
+          fontFamily:"'JetBrains Mono',monospace",transition:"all .2s",
+          flex:1,minWidth:120,textAlign:"center",
+        },
+        onMouseEnter:function(ev){ev.target.style.borderColor="#e8a020";ev.target.style.color="#e8a020"},
+        onMouseLeave:function(ev){ev.target.style.borderColor="#1a2e3e";ev.target.style.color="#7a9aaa"}
+        },p.name)})
+      ),
+
+      // W/H Warning
+      note.warn&&e("div",{style:{padding:"8px 14px",background:"#2a1a10",border:"1px solid #6a3a1a",borderRadius:8,marginBottom:14,fontSize:11,color:"#e8a040",fontFamily:"'JetBrains Mono',monospace"}},note.warn),
+
+      // Parameters
+      e("div",{style:{background:"#0a1620",border:"1px solid #1a2e3e",borderRadius:10,padding:"20px 20px 12px",marginBottom:20}},
+        e("div",{style:{fontSize:10,letterSpacing:2,color:"#3a6a7a",textTransform:"uppercase",fontFamily:"'JetBrains Mono',monospace",marginBottom:14}},"GEOMETRY & MATERIAL"),
+        e(ParamInput,{label:"W",unit:"\u03BCm",value:W,onChange:setW,min:50,max:500,step:10,color:"#e8a020"}),
+        (mode==="cpwg"||mode==="cpwg_strip")&&e(ParamInput,{label:"S",unit:"\u03BCm",value:S,onChange:setS,min:50,max:5000,step:10,color:"#8a9aaa"}),
+        e(ParamInput,{label:"G",unit:"\u03BCm",value:G,onChange:setG,min:50,max:1000,step:10,color:"#6baaff"}),
+        e(ParamInput,{label:"H",unit:"\u03BCm",value:H,onChange:setH,min:50,max:2000,step:10,color:"#4a8ab0"}),
+        (mode==="stripline"||mode==="cpwg_strip")&&e(ParamInput,{label:"H2",unit:"\u03BCm",value:H2,onChange:setH2,min:50,max:2000,step:10,color:"#b06ae0"}),
+        e(ParamInput,{label:"T",unit:"\u03BCm",value:T,onChange:setT,min:10,max:100,step:.5,color:"#7a6a5a",decimals:1}),
+        e(ParamInput,{label:"\u03B5r",unit:"",value:Er,onChange:setEr,min:1.0,max:12.0,step:.1,color:"#20c8a0"})
+      ),
+
+      // Primary result
+      e("div",{style:{marginBottom:14}},
+        e(ResultCard,{label:"Differential Impedance (Zdiff = 2\u00D7Zodd)",value:fmt(result.Z_diff),unit:"\u03A9",accent:"#e8a020",big:true})
+      ),
+
+      // Secondary results
+      e("div",{style:{display:"flex",gap:8,marginBottom:10,flexWrap:"wrap"}},
+        e(ResultCard,{label:"Z\u2080 single",value:fmt(result.Z_single),unit:"\u03A9",accent:"#c8d0d8"}),
+        e(ResultCard,{label:"Z odd",value:fmt(result.Z_odd),unit:"\u03A9",accent:"#ff6b6b"}),
+        e(ResultCard,{label:"Z even",value:fmt(result.Z_even),unit:"\u03A9",accent:"#6baaff"})
+      ),
+      e("div",{style:{display:"flex",gap:8,flexWrap:"wrap"}},
+        e(ResultCard,{label:"\u03B5r eff",value:fmt(result.Eeff_diff,3),unit:"",accent:"#20c8a0"}),
+        e(ResultCard,{label:"Coupling k",value:isFinite(result.kc)?(result.kc*100).toFixed(1):"\u2014",unit:"%",accent:"#c880e0"}),
+        e(ResultCard,{label:"Delay",value:fmt(result.delay),unit:"ps/mm",accent:"#e0c040"})
+      ),
+
+      // Ad: Mid content
+      e("div",{className:"ad-container",style:{marginTop:16,marginBottom:8}},
+        e("ins",{className:"adsbygoogle",style:{display:"block"},"data-ad-client":"ca-pub-XXXXXXXXXXXXXXXX","data-ad-slot":"XXXXXXXXXX","data-ad-format":"rectangle","data-full-width-responsive":"true"})
+      ),
+
+      // Export
+      e("div",{style:{display:"flex",gap:8,marginTop:16,marginBottom:8}},
+        e("button",{onClick:saveTXT,style:Object.assign({},btnBase),
+          onMouseEnter:function(ev){ev.currentTarget.style.borderColor="#e8a020";ev.currentTarget.style.color="#e8a020"},
+          onMouseLeave:function(ev){ev.currentTarget.style.borderColor="#1a2e3e";ev.currentTarget.style.color="#7a9aaa"}
+        },dlIcon()," Save TXT"),
+        e("button",{onClick:saveCSV,style:Object.assign({},btnBase),
+          onMouseEnter:function(ev){ev.currentTarget.style.borderColor="#20c8a0";ev.currentTarget.style.color="#20c8a0"},
+          onMouseLeave:function(ev){ev.currentTarget.style.borderColor="#1a2e3e";ev.currentTarget.style.color="#7a9aaa"}
+        },dlIcon()," Save CSV")
+      ),
+
+      // Formula
+      e("div",{style:{marginTop:24,padding:"14px 18px",background:"#0a1620",border:"1px solid #1a2e3e",borderRadius:8,fontSize:11,color:"#4a6a7a",lineHeight:1.7,fontFamily:"'JetBrains Mono',monospace"}},
+        e("div",{style:{marginBottom:6}},e("span",{style:{color:"#5a8a9a",fontWeight:700}},"FORMULA")," \u2014 ",note.formula),
+        e("div",null,e("span",{style:{color:"#5a8a9a",fontWeight:700}},"REF")," \u2014 ",note.ref),
+        e("div",{style:{marginTop:8,color:"#3a5a6a"}},"Accuracy: Microstrip ~5\u20137%, Stripline ~1\u20132% (IPC-2141A). For production, validate with 2D field solver (Sonnet, HFSS, Si9000).")
+      ),
+
+      // Ad: Bottom banner
+      e("div",{className:"ad-container",style:{marginTop:20}},
+        e("ins",{className:"adsbygoogle",style:{display:"block"},"data-ad-client":"ca-pub-XXXXXXXXXXXXXXXX","data-ad-slot":"XXXXXXXXXX","data-ad-format":"auto","data-full-width-responsive":"true"})
+      )
+    )
+  );
+}
+
+// Initialize AdSense after render
+function initAds(){
+  try{
+    var ads=document.querySelectorAll(".adsbygoogle");
+    ads.forEach(function(){(window.adsbygoogle=window.adsbygoogle||[]).push({})});
+  }catch(e){}
+}
+setTimeout(initAds,1000);
+
+ReactDOM.render(e(App),document.getElementById("root"));
+</script>
+</body>
+</html>
